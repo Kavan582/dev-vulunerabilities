@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+**/__pycache__
+**/*.pyc
+*.db
+.env
+.env.*
+notify
+node_modules
+reports
+docs
+tests
+helm
+terraform
+*.md
