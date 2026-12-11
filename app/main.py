@@ -1,12 +1,14 @@
+import hashlib
 import logging
+import secrets
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Optional
 
 import httpx
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, status
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 import models
@@ -105,6 +107,37 @@ class ScanOut(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class ShareCreate(BaseModel):
+    password: Optional[str] = Field(default=None, min_length=8, max_length=128)
+
+
+class ShareOut(BaseModel):
+    share_url: str
+    expires_at: datetime
+
+
+class SharedScanOut(BaseModel):
+    """Public view of a scan: deliberately omits owner_id and internal ids."""
+    title: str
+    description: Optional[str]
+    severity: str
+    status: str
+    cve_id: Optional[str]
+    affected_component: str
+    remediation_notes: Optional[str]
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+SHARE_TTL = timedelta(hours=24)
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -270,6 +303,72 @@ def delete_scan(
         raise HTTPException(status_code=404, detail="Scan not found")
     db.delete(scan)
     db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Shared report links
+# ---------------------------------------------------------------------------
+
+@app.post("/scans/{scan_id}/share", response_model=ShareOut, status_code=201)
+def create_share_link(
+    scan_id: int,
+    request: Request,
+    payload: Optional[ShareCreate] = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    # Only the owner may share a scan (404, not 403, so ids are not enumerable).
+    scan = db.query(models.ScanResult).filter(
+        models.ScanResult.id == scan_id,
+        models.ScanResult.owner_id == current_user.id,
+    ).first()
+    if not scan:
+        raise HTTPException(status_code=404, detail="Scan not found")
+
+    token = secrets.token_urlsafe(32)  # 256 bits of entropy
+    expires_at = datetime.utcnow() + SHARE_TTL
+    link = models.ShareLink(
+        token_hash=_hash_token(token),
+        scan_id=scan.id,
+        created_by=current_user.id,
+        password_hash=get_password_hash(payload.password) if payload and payload.password else None,
+        expires_at=expires_at,
+    )
+    db.add(link)
+    db.commit()
+    # Prototype choice: build the URL from the incoming request's host.
+    base = str(request.base_url).rstrip("/")
+    return {"share_url": f"{base}/share/{token}", "expires_at": expires_at}
+
+
+@app.get("/share/{token}", response_model=SharedScanOut)
+def get_shared_scan(
+    token: str,
+    response: Response,
+    password: Optional[str] = Query(default=None, max_length=128),
+    db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    not_found = HTTPException(status_code=404, detail="Share link not found or expired")
+
+    link = db.query(models.ShareLink).filter(
+        models.ShareLink.token_hash == _hash_token(token)
+    ).first()
+    if not link or link.expires_at <= datetime.utcnow():
+        raise not_found
+
+    if link.password_hash:
+        if not password or not verify_password(password, link.password_hash):
+            raise HTTPException(
+                status_code=401,
+                detail="Password required or incorrect",
+                headers={"Cache-Control": "no-store"},
+            )
+
+    scan = db.query(models.ScanResult).filter(models.ScanResult.id == link.scan_id).first()
+    if not scan:
+        raise not_found
+    return scan
 
 
 # ---------------------------------------------------------------------------

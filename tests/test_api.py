@@ -148,3 +148,80 @@ def test_delete_scan():
 
     resp = client.delete(f"/scans/{scan_id}", headers=auth_headers(token))
     assert resp.status_code == 204
+
+
+# ---------------------------------------------------------------------------
+# Shared report links
+# ---------------------------------------------------------------------------
+
+def _make_scan(token):
+    resp = client.post(
+        "/scans",
+        json={"title": "XSS in login", "severity": "high", "affected_component": "web"},
+        headers=auth_headers(token),
+    )
+    return resp.json()["id"]
+
+
+def _token_from_url(url):
+    return url.rsplit("/", 1)[-1]
+
+
+def test_share_link_happy_path():
+    t = register_and_login()
+    sid = _make_scan(t)
+    resp = client.post(f"/scans/{sid}/share", headers=auth_headers(t))
+    assert resp.status_code == 201
+    token = _token_from_url(resp.json()["share_url"])
+    pub = client.get(f"/share/{token}")
+    assert pub.status_code == 200
+    assert pub.json()["title"] == "XSS in login"
+    assert "owner_id" not in pub.json()
+    assert pub.headers["cache-control"] == "no-store"
+
+
+def test_share_requires_auth_and_ownership():
+    a = register_and_login()
+    b = register_and_login("bob", "bob@example.com")
+    sid = _make_scan(a)
+    assert client.post(f"/scans/{sid}/share").status_code in (401, 403)
+    assert client.post(f"/scans/{sid}/share", headers=auth_headers(b)).status_code == 404
+
+
+def test_share_password_protection():
+    t = register_and_login()
+    sid = _make_scan(t)
+    url = client.post(
+        f"/scans/{sid}/share", json={"password": "correct-horse"}, headers=auth_headers(t)
+    ).json()["share_url"]
+    token = _token_from_url(url)
+    assert client.get(f"/share/{token}").status_code == 401
+    assert client.get(f"/share/{token}", params={"password": "wrong-pass1"}).status_code == 401
+    assert client.get(f"/share/{token}", params={"password": "correct-horse"}).status_code == 200
+
+
+def test_share_expiry():
+    from datetime import datetime, timedelta
+    import models as m
+    t = register_and_login()
+    sid = _make_scan(t)
+    token = _token_from_url(
+        client.post(f"/scans/{sid}/share", headers=auth_headers(t)).json()["share_url"]
+    )
+    db = TestingSessionLocal()
+    link = db.query(m.ShareLink).first()
+    link.expires_at = datetime.utcnow() - timedelta(seconds=1)
+    db.commit()
+    db.close()
+    assert client.get(f"/share/{token}").status_code == 404
+
+
+def test_share_invalid_token():
+    assert client.get("/share/not-a-real-token").status_code == 404
+
+
+def test_share_short_password_rejected():
+    t = register_and_login()
+    sid = _make_scan(t)
+    resp = client.post(f"/scans/{sid}/share", json={"password": "abc"}, headers=auth_headers(t))
+    assert resp.status_code == 422
